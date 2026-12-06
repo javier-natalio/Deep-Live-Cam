@@ -651,19 +651,15 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
     # Now, work with the guaranteed uint8 'swapped_frame'
 
     if mouth_mask_enabled: # Check if mouth_mask is enabled
-        # Create a mask for the target face
-        face_mask = create_face_mask(target_face, original_frame) # Use original_frame for mask creation geometry
-
-        # Create the mouth mask using the ORIGINAL frame (before swap) for cutout
+        # Mouth mask is built from the original frame so the cutout is the real mouth.
         mouth_mask, mouth_cutout, mouth_box, lower_lip_polygon = (
-            create_lower_mouth_mask(target_face, original_frame) # Use original_frame for real mouth cutout
+            create_lower_mouth_mask(target_face, original_frame)
         )
 
         # Apply the mouth area only if mouth_cutout exists
         if mouth_cutout is not None and mouth_box != (0,0,0,0):
-            # Apply mouth area (from original) onto the 'swapped_frame'
             swapped_frame = apply_mouth_area(
-                swapped_frame, mouth_cutout, mouth_box, face_mask, lower_lip_polygon
+                swapped_frame, mouth_cutout, mouth_box, mouth_mask, lower_lip_polygon
             )
 
             # Draw bounding box only while slider is being dragged
@@ -1182,24 +1178,77 @@ def process_video(source_path: str, temp_frame_paths: List[str]) -> None:
 # MASKING FUNCTIONS (Mostly unchanged, added safety checks and minor improvements)
 # ==========================
 
-def _ellipse_polygon(
-    center: np.ndarray,
-    axes: Tuple[float, float],
-    angle_deg: float,
-    n: int = 48,
+# Outer lip in contour order (InsightFace 106 -> dlib-style outer mouth).
+# Image-left corner, across the upper lip (including the cupid's bow), image-right
+# corner, then back along the lower lip. Index order 52..63 self-intersects.
+_OUTER_LIP_INDICES = np.array(
+    [52, 64, 63, 71, 67, 68, 61, 58, 59, 53, 56, 55], dtype=np.int32
+)
+
+
+def _smooth_closed_curve(points: np.ndarray, samples_per_seg: int = 6) -> np.ndarray:
+    """Periodic Catmull-Rom through a closed polyline.
+
+    Densifies the 12 lip landmarks so the mask follows the bow and corners
+    instead of a 12-sided polygon.
+    """
+    pts = np.asarray(points, dtype=np.float32)
+    n = int(pts.shape[0])
+    if n < 3:
+        return pts.copy()
+    samples_per_seg = max(1, int(samples_per_seg))
+    ext = np.vstack((pts[-1:], pts, pts[:2]))
+    out = np.empty((n * samples_per_seg, 2), dtype=np.float32)
+    cursor = 0
+    for i in range(1, n + 1):
+        p0, p1, p2, p3 = ext[i - 1], ext[i], ext[i + 1], ext[i + 2]
+        for k in range(samples_per_seg):
+            t = k / float(samples_per_seg)
+            t2 = t * t
+            t3 = t2 * t
+            out[cursor] = 0.5 * (
+                (2.0 * p1)
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+            )
+            cursor += 1
+    return out
+
+
+def _offset_closed_curve(
+    points: np.ndarray, distance: float, chin_extra: float = 0.0
 ) -> np.ndarray:
-    """Sample a closed ellipse as an Nx2 float polygon (not closed-duplicated)."""
-    cx, cy = float(center[0]), float(center[1])
-    ax, ay = max(1.0, float(axes[0])), max(1.0, float(axes[1]))
-    rad = np.deg2rad(angle_deg)
-    cos_a, sin_a = np.cos(rad), np.sin(rad)
-    t = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False, dtype=np.float32)
-    x = ax * np.cos(t)
-    y = ay * np.sin(t)
-    # Rotate then translate into image space.
-    xr = x * cos_a - y * sin_a + cx
-    yr = x * sin_a + y * cos_a + cy
-    return np.stack((xr, yr), axis=1)
+    """Push a closed curve outward along smoothed normals.
+
+    ``chin_extra`` lowers the bottom half on a smooth ramp. A normal-aligned
+    push would pinch the lower lip into a point; the ramp keeps its curve.
+    """
+    pts = np.asarray(points, dtype=np.float32)
+    if int(pts.shape[0]) < 3:
+        return pts.copy()
+    tangent = np.roll(pts, -1, axis=0) - np.roll(pts, 1, axis=0)
+    normals = np.stack((-tangent[:, 1], tangent[:, 0]), axis=1)
+    normals = np.roll(normals, 1, axis=0) + normals + np.roll(normals, -1, axis=0)
+    lengths = np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-6)
+    normals = normals / lengths
+    center = np.mean(pts, axis=0)
+    if float(np.sum((pts - center) * normals)) < 0.0:
+        normals = -normals
+    offset = pts + normals * np.float32(distance)
+    if chin_extra > 0.0:
+        center_y = float(center[1])
+        half = max(1.0, float(np.max(pts[:, 1]) - center_y))
+        t = np.clip((pts[:, 1] - center_y) / half, 0.0, 1.0).astype(np.float32)
+        t = t * t * (3.0 - 2.0 * t)
+        offset[:, 1] += t * np.float32(chin_extra)
+    return offset
+
+
+def _mouth_feather_px(mouth_h: float, size_s: float) -> float:
+    """Feather width that tracks lip size. Wide enough to hide the seam, narrow
+    enough that the fade stays on the skin around the lips."""
+    return float(np.clip((0.20 + 0.10 * size_s) * max(4.0, mouth_h), 6.0, 32.0))
 
 
 def create_lower_mouth_mask(
@@ -1212,152 +1261,76 @@ def create_lower_mouth_mask(
 
     # Validate face and landmarks
     if face is None or not hasattr(face, 'landmark_2d_106'):
-        # print("Warning: Invalid face object passed to create_lower_mouth_mask.")
         return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
     landmarks = face.landmark_2d_106
 
-    # Check landmark validity
     if landmarks is None or not isinstance(landmarks, np.ndarray) or landmarks.shape[0] < 106:
-        # print("Warning: Invalid or insufficient landmarks for mouth mask.")
         return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-    try: # Wrap main logic in try-except
-        # Outer mouth/lip landmarks (52-63). Connecting them in raw index order
-        # yields a jagged self-crossing outline; we only use the point cloud to
-        # fit a smooth ellipse so the mask stays round-shaped.
-        lower_lip_order = list(range(52, 64))
-
-        # All indices must be valid for the loaded landmark set
-        if max(lower_lip_order) >= landmarks.shape[0]:
-            # print(f"Warning: Landmark index out of bounds for shape {landmarks.shape[0]}.")
+    try:
+        if int(_OUTER_LIP_INDICES.max()) >= landmarks.shape[0]:
             return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-        lower_lip_landmarks = landmarks[lower_lip_order].astype(np.float32)
-
-        # Filter out potential NaN or Inf values in landmarks
-        if not np.all(np.isfinite(lower_lip_landmarks)):
-            # print("Warning: Non-finite values detected in lower lip landmarks.")
+        lip = landmarks[_OUTER_LIP_INDICES].astype(np.float32)
+        if not np.all(np.isfinite(lip)):
             return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-        center = np.mean(lower_lip_landmarks, axis=0)
-        if not np.all(np.isfinite(center)): # Check center calculation
-            # print("Warning: Could not calculate valid center for mouth mask.")
-            return mask, mouth_cutout, mouth_box, lower_lip_polygon
+        mouth_w = max(4.0, float(np.max(lip[:, 0]) - np.min(lip[:, 0])))
+        mouth_h = max(3.0, float(np.max(lip[:, 1]) - np.min(lip[:, 1])))
 
-        # Drive expansion from the Mouth Mask slider so it actually responds.
-        # s: 0.0 (slider ~0, tight lip outline) -> 1.0 (slider 100, mouth->chin).
-        mouth_mask_size = getattr(modules.globals, "mouth_mask_size", 0.0) # 0-100 slider
+        # s: ~0 tight on the lips, 1 extends the same shape down toward the chin.
+        mouth_mask_size = getattr(modules.globals, "mouth_mask_size", 0.0)
         s = max(0.0, min(1.0, mouth_mask_size / 100.0))
 
-        # Base mouth half-sizes from the landmark cloud.
-        half_w = max(4.0, 0.5 * (np.max(lower_lip_landmarks[:, 0]) - np.min(lower_lip_landmarks[:, 0])))
-        half_h = max(3.0, 0.5 * (np.max(lower_lip_landmarks[:, 1]) - np.min(lower_lip_landmarks[:, 1])))
+        # Polygon edge sits one feather outside the lip line, so the lips stay
+        # fully original and the fade is only on the surrounding skin. Slider
+        # growth is eased in (slow at the low end) and the chin drop is a
+        # separate downward ramp, so a modest setting still hugs the mouth.
+        feather_px = _mouth_feather_px(mouth_h, s)
+        grow = (s ** 1.35) * (0.22 * mouth_h + 0.04 * mouth_w)
+        pad = feather_px + grow
+        chin_extra = (s ** 1.25) * mouth_h * 0.85
 
-        # Grow into a rounder oval; add downward stretch/shift toward the chin
-        # at higher slider values (same intent as the old per-point chin_bias).
-        expansion_factor = 1.0 + s * 2.0          # 1.0x -> 3.0x
-        axes_x = half_w * expansion_factor * 1.15  # slight widen so it reads oval, not flat
-        axes_y = half_h * expansion_factor * (1.0 + s * 1.5)
-        ellipse_center = center.copy()
-        ellipse_center[1] += half_h * s * 1.2     # bias coverage toward chin
-
-        # Prefer pose-aware ellipse from the landmark cloud when possible.
-        angle_deg = 0.0
-        try:
-            (fit_c, fit_axes, fit_angle) = cv2.fitEllipse(
-                lower_lip_landmarks.astype(np.float32)
-            )
-            # fitEllipse returns full axis lengths; convert to half-axes and scale.
-            angle_deg = float(fit_angle)
-            axes_x = max(1.0, 0.5 * float(fit_axes[0]) * expansion_factor * 1.15)
-            axes_y = max(
-                1.0, 0.5 * float(fit_axes[1]) * expansion_factor * (1.0 + s * 1.5)
-            )
-            ellipse_center = np.array(fit_c, dtype=np.float32)
-            ellipse_center[1] += half_h * s * 1.2
-        except (cv2.error, ValueError, TypeError):
-            pass
-
-        expanded_landmarks = _ellipse_polygon(
-            ellipse_center, (axes_x, axes_y), angle_deg, n=48
-        )
-
-        # Ensure landmarks are finite after adjustments
-        if not np.all(np.isfinite(expanded_landmarks)):
-            # print("Warning: Non-finite values detected after expanding landmarks.")
+        curve = _smooth_closed_curve(lip, samples_per_seg=6)
+        expanded = _offset_closed_curve(curve, pad, chin_extra=chin_extra)
+        if not np.all(np.isfinite(expanded)):
             return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
-        expanded_landmarks_i = np.round(expanded_landmarks).astype(np.int32)
+        expanded_i = np.round(expanded).astype(np.int32)
+        min_x, min_y = np.min(expanded_i, axis=0)
+        max_x, max_y = np.max(expanded_i, axis=0)
 
-        min_x, min_y = np.min(expanded_landmarks_i, axis=0)
-        max_x, max_y = np.max(expanded_landmarks_i, axis=0)
-
-        # Add padding *after* initial min/max calculation
-        padding_ratio = 0.1 # Percentage padding
-        padding_x = int((max_x - min_x) * padding_ratio)
-        padding_y = int((max_y - min_y) * padding_ratio) # Use y-range for y-padding
-
-        # Apply padding and clamp to frame boundaries
+        # A few pixels past the contour so the soft edge is not clipped into a box.
+        margin = int(max(4, round(feather_px * 0.35)))
         frame_h, frame_w = frame.shape[:2]
-        min_x = max(0, min_x - padding_x)
-        min_y = max(0, min_y - padding_y)
-        max_x = min(frame_w, max_x + padding_x)
-        max_y = min(frame_h, max_y + padding_y)
-
+        min_x = max(0, int(min_x) - margin)
+        min_y = max(0, int(min_y) - margin)
+        max_x = min(frame_w, int(max_x) + margin)
+        max_y = min(frame_h, int(max_y) + margin)
 
         if max_x > min_x and max_y > min_y:
-            # Create the mask ROI
-            mask_roi_h = max_y - min_y
-            mask_roi_w = max_x - min_x
-            mask_roi = np.zeros((mask_roi_h, mask_roi_w), dtype=np.uint8)
+            mask_roi = np.zeros((max_y - min_y, max_x - min_x), dtype=np.uint8)
+            poly = expanded_i - np.array([min_x, min_y], dtype=np.int32)
+            cv2.fillPoly(mask_roi, [poly], 255)
 
-            # Draw the round ellipse directly in ROI space (smoother than a
-            # coarse polygon fill at small sizes).
-            roi_center = (
-                int(round(ellipse_center[0] - min_x)),
-                int(round(ellipse_center[1] - min_y)),
-            )
-            roi_axes = (max(1, int(round(axes_x))), max(1, int(round(axes_y))))
-            cv2.ellipse(
-                mask_roi,
-                roi_center,
-                roi_axes,
-                angle_deg,
-                0,
-                360,
-                255,
-                -1,
-                lineType=cv2.LINE_AA,
-            )
+            # Ramp alpha across a band inside the lip contour. A Gaussian blur
+            # would round this back toward an ellipse and clip on the box.
+            dist = cv2.distanceTransform(mask_roi, cv2.DIST_L2, 5)
+            feathered = np.clip(dist / max(feather_px, 1.0), 0.0, 1.0).astype(np.float32)
+            feathered = cv2.GaussianBlur(feathered, (0, 0), 0.6)
+            mask_roi = np.clip(feathered * 255.0, 0, 255).astype(np.uint8)
 
-            # Apply Gaussian blur (GPU-accelerated when available)
-            blur_k_size = getattr(modules.globals, "mask_blur_kernel", 15) # Default 15
-            blur_k_size = max(1, blur_k_size // 2 * 2 + 1) # Ensure odd
-            mask_roi = gpu_gaussian_blur(mask_roi, (blur_k_size, blur_k_size), 0)
-
-            # Place the mask ROI in the full-sized mask
             mask[min_y:max_y, min_x:max_x] = mask_roi
-
-            # Extract the masked area from the *original* frame
             mouth_cutout = frame[min_y:max_y, min_x:max_x].copy()
+            lower_lip_polygon = expanded_i
+            mouth_box = (min_x, min_y, max_x, max_y)
 
-            lower_lip_polygon = expanded_landmarks_i # Smooth oval in frame coords
-            mouth_box = (min_x, min_y, max_x, max_y) # Return the calculated box
-        else:
-            # print("Warning: Invalid mouth mask bounding box after padding/clamping.") # Optional debug
-            pass
-
-    except IndexError as idx_e:
-        # print(f"Warning: Landmark index out of bounds during mouth mask creation: {idx_e}") # Optional debug
+    except IndexError:
         pass
     except Exception as e:
-        print(f"Error in create_lower_mouth_mask: {e}") # Print unexpected errors
-        # import traceback
-        # traceback.print_exc()
-        pass
+        print(f"Error in create_lower_mouth_mask: {e}")
 
-    # Return values, ensuring defaults if errors occurred
     return mask, mouth_cutout, mouth_box, lower_lip_polygon
 
 
@@ -1390,7 +1363,7 @@ def draw_mouth_mask_visualization(
     if max_x <= min_x or max_y <= min_y:
         return frame # Invalid box
 
-    # Draw the mouth oval (green outline)
+    # Draw the lip-shaped mask outline (green)
     try:
          # Ensure polygon points are within frame boundaries before drawing
          safe_polygon = lower_lip_polygon.copy()
@@ -1429,100 +1402,79 @@ def apply_mouth_area(
     frame: np.ndarray,
     mouth_cutout: np.ndarray,
     mouth_box: tuple,
-    face_mask: np.ndarray, # Full face mask (for blending edges)
-    mouth_polygon: np.ndarray, # Specific polygon for the mouth area itself
+    mouth_mask: np.ndarray, # Feathered lip-shaped alpha, full frame, uint8
+    mouth_polygon: np.ndarray, # Lip contour in frame coordinates (for fallback)
 ) -> np.ndarray:
 
-    # Basic validation
     if (frame is None or mouth_cutout is None or mouth_box is None or
-        face_mask is None or mouth_polygon is None):
-        # print("Warning: Invalid input (None value) to apply_mouth_area") # Optional debug
+        mouth_mask is None or mouth_polygon is None):
         return frame
-    if (mouth_cutout.size == 0 or face_mask.size == 0 or len(mouth_polygon) < 3):
-        # print("Warning: Invalid input (empty array/polygon) to apply_mouth_area") # Optional debug
+    if mouth_cutout.size == 0 or mouth_mask.size == 0 or len(mouth_polygon) < 3:
         return frame
 
-    try: # Wrap main logic in try-except
-        min_x, min_y, max_x, max_y = map(int, mouth_box) # Ensure integer coords
-        box_width = max_x - min_x
-        box_height = max_y - min_y
-
-        # Check box validity
-        if box_width <= 0 or box_height <= 0:
-            # print("Warning: Invalid mouth box dimensions in apply_mouth_area.")
+    try:
+        min_x, min_y, max_x, max_y = map(int, mouth_box)
+        if max_x <= min_x or max_y <= min_y:
             return frame
 
-        # Define the Region of Interest (ROI) on the target frame (swapped frame)
         frame_h, frame_w = frame.shape[:2]
-        # Clamp coordinates strictly within frame boundaries
         min_y, max_y = max(0, min_y), min(frame_h, max_y)
         min_x, max_x = max(0, min_x), min(frame_w, max_x)
-
-        # Recalculate box dimensions based on clamped coords
         box_width = max_x - min_x
         box_height = max_y - min_y
         if box_width <= 0 or box_height <= 0:
-            # print("Warning: ROI became invalid after clamping in apply_mouth_area.")
-            return frame # ROI is invalid
+            return frame
 
         roi = frame[min_y:max_y, min_x:max_x]
-
-        # Ensure ROI extraction was successful
         if roi.size == 0:
-            # print("Warning: Extracted ROI is empty in apply_mouth_area.")
             return frame
 
-        # Resize mouth cutout from original frame to fit the ROI size
-        resized_mouth_cutout = None
         if roi.shape[:2] != mouth_cutout.shape[:2]:
-             # Check if mouth_cutout has valid dimensions before resizing
-             if mouth_cutout.shape[0] > 0 and mouth_cutout.shape[1] > 0:
-                  resized_mouth_cutout = gpu_resize(mouth_cutout, (box_width, box_height), interpolation=cv2.INTER_LINEAR)
-             else:
-                 # print("Warning: mouth_cutout has invalid dimensions, cannot resize.")
-                 return frame # Cannot proceed without valid cutout
+            if mouth_cutout.shape[0] <= 0 or mouth_cutout.shape[1] <= 0:
+                return frame
+            resized_mouth_cutout = gpu_resize(
+                mouth_cutout, (box_width, box_height), interpolation=cv2.INTER_LINEAR
+            )
         else:
-             resized_mouth_cutout = mouth_cutout
+            resized_mouth_cutout = mouth_cutout
 
-        # If resize failed or original was invalid
         if resized_mouth_cutout is None or resized_mouth_cutout.size == 0:
-            # print("Warning: Mouth cutout is invalid after resize attempt.")
             return frame
 
-        # --- Mask Creation ---
-        # Create a mask based on the mouth_polygon, relative to the ROI
-        polygon_mask_roi = np.zeros(roi.shape[:2], dtype=np.uint8)
-        adjusted_polygon = mouth_polygon - [min_x, min_y]
-        cv2.fillPoly(polygon_mask_roi, [adjusted_polygon.astype(np.int32)], 255)
+        # Prefer the contour-feathered mask. Fall back to the polygon if the
+        # stored mask does not line up with this ROI.
+        alpha_u8 = None
+        if (
+            mouth_mask.ndim == 2
+            and mouth_mask.shape[0] >= max_y
+            and mouth_mask.shape[1] >= max_x
+        ):
+            cropped = mouth_mask[min_y:max_y, min_x:max_x]
+            if cropped.shape[:2] == roi.shape[:2] and int(cropped.max()) > 0:
+                alpha_u8 = cropped
+        if alpha_u8 is None:
+            alpha_u8 = np.zeros(roi.shape[:2], dtype=np.uint8)
+            adjusted = mouth_polygon - np.array([min_x, min_y], dtype=np.int32)
+            cv2.fillPoly(alpha_u8, [adjusted.astype(np.int32)], 255)
 
-        # Feather the edges with Gaussian blur for smooth blending
-        feather_amount = max(1, min(30, min(box_width, box_height) // 8))
-        kernel_size = 2 * feather_amount + 1
-        feathered_mask = cv2.GaussianBlur(polygon_mask_roi.astype(np.float32), (kernel_size, kernel_size), 0)
+        alpha = alpha_u8.astype(np.float32) * np.float32(1.0 / 255.0)
 
-        # Normalize to [0.0, 1.0]
-        max_val = feathered_mask.max()
-        if max_val > 1e-6:
-            feathered_mask = feathered_mask / max_val
-        else:
-            feathered_mask.fill(0.0)
-
-        # --- Blending: paste original mouth onto swapped face ---
-        if len(frame.shape) == 3 and frame.shape[2] == 3:
-            mask_3ch = feathered_mask[:, :, np.newaxis].astype(np.float32)
-            inv_mask = 1.0 - mask_3ch
-
-            # Blend: (original_mouth * mask) + (swapped_face * (1 - mask))
-            blended_roi = (resized_mouth_cutout.astype(np.float32) * mask_3ch +
-                           roi.astype(np.float32) * inv_mask)
-
+        if len(frame.shape) == 3 and frame.shape[2] == 3 and resized_mouth_cutout.ndim == 3:
+            # Match the original mouth's color to the swapped face only near the
+            # rim. The lip interior keeps its real color; the seam takes on the
+            # surrounding swapped skin so the boundary does not read as a cut.
+            color_corrected = apply_color_transfer(resized_mouth_cutout, roi)
+            a = alpha[:, :, np.newaxis]
+            seam = np.float32(1.0) - a
+            src = (
+                resized_mouth_cutout.astype(np.float32) * a
+                + color_corrected.astype(np.float32) * seam
+            )
+            blended_roi = src * a + roi.astype(np.float32) * seam
             frame[min_y:max_y, min_x:max_x] = np.clip(blended_roi, 0, 255).astype(np.uint8)
 
     except Exception as e:
-        print(f"Error applying mouth area: {e}") # Optional debug
-        # import traceback
-        # traceback.print_exc()
-        pass # Don't crash, just return the frame as is
+        print(f"Error applying mouth area: {e}")
 
     return frame
 
