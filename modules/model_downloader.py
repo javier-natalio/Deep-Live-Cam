@@ -68,7 +68,7 @@ def is_present(name: str, dest_dir: Optional[str] = None) -> bool:
     return os.path.isfile(path) and os.path.getsize(path) > 0
 
 
-def _download(name: str, url: str, target: str, size: Optional[int]) -> bool:
+def _download(name: str, url: str, target: str, size: Optional[int], quiet: bool = False) -> bool:
     os.makedirs(os.path.dirname(target) or MODELS_DIR, exist_ok=True)
     partial = target + ".part"
     resume_from = os.path.getsize(partial) if os.path.isfile(partial) else 0
@@ -86,7 +86,7 @@ def _download(name: str, url: str, target: str, size: Optional[int]) -> bool:
                 os.remove(partial)
             except OSError:
                 pass
-            return _download(name, url, target, size)
+            return _download(name, url, target, size, quiet=quiet)
         print(f"[DLC.MODELS] Failed to download {name}: HTTP {error.code}")
         return False
     except (urllib.error.URLError, OSError) as error:
@@ -101,20 +101,29 @@ def _download(name: str, url: str, target: str, size: Optional[int]) -> bool:
         mode = "ab" if resume_from else "wb"
         try:
             with open(partial, mode) as handle:
-                with tqdm(
-                    total=total,
-                    initial=resume_from,
-                    desc=f"Downloading {os.path.basename(name)}",
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                ) as progress:
+                if quiet:
+                    # A progress bar on every chunk holds the GIL often enough
+                    # to freeze the Qt window for the whole download.
                     while True:
                         buffer = response.read(CHUNK_SIZE)
                         if not buffer:
                             break
                         handle.write(buffer)
-                        progress.update(len(buffer))
+                else:
+                    with tqdm(
+                        total=total,
+                        initial=resume_from,
+                        desc=f"Downloading {os.path.basename(name)}",
+                        unit="B",
+                        unit_scale=True,
+                        unit_divisor=1024,
+                    ) as progress:
+                        while True:
+                            buffer = response.read(CHUNK_SIZE)
+                            if not buffer:
+                                break
+                            handle.write(buffer)
+                            progress.update(len(buffer))
         except (urllib.error.URLError, OSError) as error:
             print(f"[DLC.MODELS] Download of {name} interrupted: {error}")
             return False
@@ -147,7 +156,7 @@ def ensure_model(
             return target
         if not quiet:
             print(f"[DLC.MODELS] {name} not found in models folder, downloading...")
-        if _download(name, resolve_url(name), target, expected_size(name)):
+        if _download(name, resolve_url(name), target, expected_size(name), quiet=quiet):
             return target
     return None
 

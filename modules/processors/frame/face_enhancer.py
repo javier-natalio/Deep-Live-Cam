@@ -66,7 +66,7 @@ def pre_start() -> bool:
     return True
 
 
-def get_face_enhancer() -> onnxruntime.InferenceSession:
+def get_face_enhancer(quiet: bool = False) -> onnxruntime.InferenceSession:
     """
     Initializes and returns the GFPGAN ONNX Runtime inference session,
     using the execution providers configured in modules.globals.
@@ -77,7 +77,7 @@ def get_face_enhancer() -> onnxruntime.InferenceSession:
         if FACE_ENHANCER is None:
             from modules.model_downloader import ensure_model
 
-            model_path = ensure_model(MODEL_FILE)
+            model_path = ensure_model(MODEL_FILE, quiet=quiet)
 
             if model_path is None:
                 raise FileNotFoundError(
@@ -388,6 +388,22 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
             break  # single-face live mode — only process first face
 
     return temp_frame
+
+
+def preload() -> None:
+    """Download and compile GFPGAN off the camera thread."""
+    from modules.processors.frame._onnx_enhancer import preload_in_background
+
+    preload_in_background(NAME, lambda: get_face_enhancer(quiet=True))
+
+
+def process_frame_live(source_face: Face | None, temp_frame: Frame,
+                       detected_faces=None) -> Frame:
+    """Live path. Never downloads or compiles the model on this call."""
+    if FACE_ENHANCER is None:
+        preload()
+        return temp_frame
+    return process_frame(source_face, temp_frame, detected_faces=detected_faces)
 
 
 def process_frame(source_face: Face | None, temp_frame: Frame,

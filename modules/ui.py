@@ -670,7 +670,10 @@ class MainWindow(QMainWindow):
             initial = "GPEN-256"
         self.cb_enhancer.setCurrentText(initial)
         self.cb_enhancer.currentTextChanged.connect(self._on_enhancer_change)
-        self.cb_enhancer.setToolTip(_("Select a face enhancement model (None = no enhancement)"))
+        self.cb_enhancer.setToolTip(_(
+            "GFPGAN is the highest quality. GPEN-512 is the best live balance. "
+            "GPEN-256 is the fastest. Switching loads the model in the background."
+        ))
         grid.addWidget(self.cb_enhancer, next_row, 1)
 
         return card
@@ -990,6 +993,15 @@ class MainWindow(QMainWindow):
         selected = key_map.get(choice)
         if selected:
             _update_tumbler(selected, True)
+            _preload_enhancer(selected)
+            labels = {
+                "face_enhancer": "GFPGAN, the highest quality enhancer",
+                "face_enhancer_gpen512": "GPEN-512",
+                "face_enhancer_gpen256": "GPEN-256",
+            }
+            update_status(
+                f"Loading {labels[selected]}. The window stays usable while it loads."
+            )
         save_switch_states()
 
     def _on_transparency_change(self, value: float) -> None:
@@ -1098,6 +1110,30 @@ class MainWindow(QMainWindow):
         # Treat OS-level close as Destroy click
         self._destroy_cb()
         event.accept()
+
+
+def _preload_enhancer(frame_processor: str) -> None:
+    """Start the enhancer download and CUDA compile off the UI thread."""
+    import importlib
+
+    try:
+        module = importlib.import_module(
+            f"modules.processors.frame.{frame_processor}"
+        )
+    except Exception as exc:
+        print(f"Could not import {frame_processor}: {exc}")
+        return
+    preload = getattr(module, "preload", None)
+    if preload is not None:
+        preload()
+
+
+def _enhance_live(fp, temp_frame, detected_faces):
+    """Run an enhancer without letting a first-time model load stall the camera."""
+    runner = getattr(fp, "process_frame_live", None)
+    if runner is not None:
+        return runner(None, temp_frame, detected_faces=detected_faces)
+    return fp.process_frame(None, temp_frame, detected_faces=detected_faces)
 
 
 def _update_tumbler(var: str, value: bool) -> None:
@@ -1294,19 +1330,13 @@ class _ProcessingWorker(QThread):
                 for fp in frame_processors:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
+                            temp_frame = _enhance_live(fp, temp_frame, cached_faces)
                     elif fp.NAME == "DLC.FACE-ENHANCER-GPEN256":
                         if modules.globals.fp_ui.get("face_enhancer_gpen256", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
+                            temp_frame = _enhance_live(fp, temp_frame, cached_faces)
                     elif fp.NAME == "DLC.FACE-ENHANCER-GPEN512":
                         if modules.globals.fp_ui.get("face_enhancer_gpen512", False):
-                            temp_frame = fp.process_frame(
-                                None, temp_frame, detected_faces=cached_faces
-                            )
+                            temp_frame = _enhance_live(fp, temp_frame, cached_faces)
                     elif fp.NAME == "DLC.FACE-SWAPPER":
                         swapped_bboxes = []
                         if modules.globals.many_faces and cached_many_faces:
@@ -1361,11 +1391,11 @@ class _ProcessingWorker(QThread):
                 for fp in frame_processors:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
-                            temp_frame = fp.process_frame_v2(temp_frame)
+                            temp_frame = _enhance_live(fp, temp_frame, None)
                     elif fp.NAME in ("DLC.FACE-ENHANCER-GPEN256", "DLC.FACE-ENHANCER-GPEN512"):
                         fp_key = fp.NAME.split(".")[-1].lower().replace("-", "_")
                         if modules.globals.fp_ui.get(fp_key, False):
-                            temp_frame = fp.process_frame_v2(temp_frame)
+                            temp_frame = _enhance_live(fp, temp_frame, None)
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 

@@ -34,10 +34,10 @@ models_dir = os.path.join(
 )
 
 
-def _obtain_model():
+def _obtain_model(quiet: bool = False):
     from modules.model_downloader import ensure_model
 
-    model_path = ensure_model(MODEL_FILE)
+    model_path = ensure_model(MODEL_FILE, quiet=quiet)
     if model_path is not None:
         return model_path
 
@@ -71,11 +71,11 @@ def pre_start() -> bool:
     return True
 
 
-def get_enhancer() -> Any:
+def get_enhancer(quiet: bool = False) -> Any:
     global ENHANCER
     with THREAD_LOCK:
         if ENHANCER is None:
-            model_path = _obtain_model()
+            model_path = _obtain_model(quiet=quiet)
             if model_path is None:
                 raise FileNotFoundError(
                     f"Model file not found: {os.path.join(models_dir, MODEL_FILE)}"
@@ -98,6 +98,20 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
     except Exception as e:
         print(f"{NAME}: Error during face enhancement: {e}")
         return temp_frame
+
+
+def preload() -> None:
+    from modules.processors.frame._onnx_enhancer import preload_in_background
+
+    preload_in_background(NAME, lambda: get_enhancer(quiet=True))
+
+
+def process_frame_live(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:
+    """Live path. Never downloads or compiles the model on this call."""
+    if ENHANCER is None:
+        preload()
+        return temp_frame
+    return process_frame(source_face, temp_frame, detected_faces=detected_faces)
 
 
 def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:

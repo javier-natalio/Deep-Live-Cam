@@ -18,6 +18,13 @@ from modules.platform_info import OPENVINO_PROVIDER_CONFIG
 
 IS_APPLE_SILICON = platform.system() == "Darwin" and platform.machine() == "arm64"
 
+# One in-flight preload per enhancer. Live frames must not download or
+# compile a model themselves — that stalls the camera thread and, while
+# the GIL is held, the Qt window too.
+_PRELOAD_GUARD = threading.Lock()
+_PRELOAD_THREADS: dict = {}
+_PRELOAD_RETRY_AFTER: dict = {}
+
 # Limit concurrent ONNX calls to avoid VRAM exhaustion on multi-face frames
 THREAD_SEMAPHORE = threading.Semaphore(min(max(1, (os.cpu_count() or 1)), 8))
 
@@ -124,6 +131,45 @@ def create_onnx_session(model_path: str) -> onnxruntime.InferenceSession:
         model_path, sess_options=session_options, providers=providers,
     )
     return session
+
+
+def preload_in_background(name: str, loader) -> None:
+    """Run ``loader`` on a daemon thread. Repeated calls share one load.
+
+    ``loader`` must be safe to call once and must return without touching
+    the Qt widgets except through ``update_status``.
+    """
+    import time
+
+    now = time.monotonic()
+    with _PRELOAD_GUARD:
+        if now < _PRELOAD_RETRY_AFTER.get(name, 0.0):
+            return
+        running = _PRELOAD_THREADS.get(name)
+        if running is not None and running.is_alive():
+            return
+
+        def _run() -> None:
+            try:
+                loader()
+                from modules.core import update_status
+                update_status(f"{name} ready.", name)
+            except Exception as exc:
+                print(f"{name}: load failed: {exc}")
+                with _PRELOAD_GUARD:
+                    _PRELOAD_RETRY_AFTER[name] = time.monotonic() + 8.0
+                try:
+                    from modules.core import update_status
+                    update_status(
+                        f"{name} failed to load. The preview is still running.",
+                        name,
+                    )
+                except Exception:
+                    pass
+
+        thread = threading.Thread(target=_run, name=f"preload-{name}", daemon=True)
+        _PRELOAD_THREADS[name] = thread
+        thread.start()
 
 
 def warmup_session(session: onnxruntime.InferenceSession) -> None:
